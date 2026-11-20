@@ -1,0 +1,40 @@
+mainmenu "MCHP eSPI Host (tester)"
+
+source "Kconfig.zephyr"
+
+menu "eSPI Host emulator"
+
+config APP_ESPI_PHY_QMSPI
+	bool "QMSPI physical layer backend"
+	default y
+	select SPI
+	help
+	  Use the MEC172x QMSPI controller (register level) to generate
+	  eSPI link waveforms. The Zephyr QMSPI driver is only used to
+	  power/clock the block and apply its pinctrl.
+
+config APP_ESPI_PHY_GPIO
+	bool "GPIO bit-banging physical layer backend"
+	default y
+	help
+	  Generate eSPI link waveforms by toggling GPIOs. Much slower than
+	  QMSPI (tens/hundreds of kHz) but fully software controlled.
+	  Selectable at run time with "espi phy gpio".
+
+config APP_ESPI_DEFAULT_FREQ_HZ
+	int "Default eSPI clock frequency (Hz)"
+	default 4000000
+	help
+	  Initial SCLK frequency. The QMSPI divider is 96 MHz / N.
+	  The GPIO backend treats this as a target and inserts busy-wait
+	  delays (0 = as fast as possible).
+
+config APP_ESPI_MAX_WAIT_STATES
+	int "Maximum WAIT_STATE (0x0F) response bytes before timeout"
+	default 64
+
+config APP_ESPI_RSP_BUF_SIZE
+	int "Response buffer size (bytes)"
+	default 512
+
+endmenu

@@ -1,0 +1,113 @@
+/*
+ * eSPI Host emulator (tester) for MEC172x Modular ASSY6930
+ *
+ * Physical link: QMSPI0 on the *Private SPI* pins (VTR1, 3.3V)
+ *   eSPI_CLK   <- GPIO125  PVT_CLK
+ *   eSPI_IO0   <- GPIO121  PVT_IO0   (host -> target in x1 mode)
+ *   eSPI_IO1   <- GPIO122  PVT_IO1   (target -> host in x1 mode)
+ *   eSPI_IO2   <- GPIO123  PVT_IO2
+ *   eSPI_IO3   <- GPIO126  PVT_IO3
+ *   eSPI_CS#   <- GPIO124  (driven as plain GPIO, *not* QMSPI CS)
+ *   eSPI_RST#  <- GPIO107  (GPIO output)
+ *   eSPI_ALERT#-> GPIO112  (GPIO input, optional)
+ *
+ * GPIO121..126 / 107 / 112 are KSO pins on this board, so the keyboard
+ * scan controller is disabled below.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	chosen {
+		zephyr,console = &uart1;
+		zephyr,shell-uart = &uart1;
+	};
+
+	/delete-node/ flash@c0000;
+	/delete-node/ memory@118000;
+	flash0: flash@b0000 {
+		reg = <0x000b0000 0x68000>;
+	};
+
+	sram0: memory@118000 {
+		compatible = "mmio-sram";
+		reg = <0x00118000 0xf800>;
+	};
+
+	zephyr,user {
+		/* raw (physical) levels are used by the application */
+		espi-cs-gpios    = <MCHP_GPIO_DECODE_124 GPIO_ACTIVE_HIGH>;
+		espi-reset-gpios = <MCHP_GPIO_DECODE_107 GPIO_ACTIVE_HIGH>;
+		espi-alert-gpios = <MCHP_GPIO_DECODE_112 GPIO_ACTIVE_HIGH>;
+
+		/* GPIO bit-banging backend: CLK, IO0, IO1, IO2, IO3 */
+		espi-bb-gpios = <MCHP_GPIO_DECODE_125 GPIO_ACTIVE_HIGH>,
+				<MCHP_GPIO_DECODE_121 GPIO_ACTIVE_HIGH>,
+				<MCHP_GPIO_DECODE_122 GPIO_ACTIVE_HIGH>,
+				<MCHP_GPIO_DECODE_123 GPIO_ACTIVE_HIGH>,
+				<MCHP_GPIO_DECODE_126 GPIO_ACTIVE_HIGH>;
+	};
+
+	/* Pin mux used to give the pins back to QMSPI after GPIO bit-banging */
+	espi_qmspi_pins: espi_qmspi_pins {
+		compatible = "vnd,pinctrl-device";
+		pinctrl-0 = < &pvt_clk_gpio125
+			      &pvt_io0_gpio121
+			      &pvt_io1_gpio122
+			      &pvt_io2_gpio123
+			      &pvt_io3_gpio126 >;
+		pinctrl-names = "default";
+		status = "okay";
+	};
+};
+
+/* QMSPI0: the Zephyr driver only powers the block and applies pinctrl,
+ * the application programs the registers directly.
+ */
+&spi0 {
+	status = "okay";
+	compatible = "microchip,xec-qmspi-ldma";
+	clock-frequency = <DT_FREQ_M(4)>;
+	lines = <4>;
+	chip-select = <0>;
+	pinctrl-0 = < &pvt_clk_gpio125
+		      &pvt_io0_gpio121
+		      &pvt_io1_gpio122
+		      &pvt_io2_gpio123
+		      &pvt_io3_gpio126 >;
+	pinctrl-names = "default";
+};
+
+/* Tester does not act as an eSPI target */
+&espi0 {
+	status = "disabled";
+};
+
+&kbc0 {
+	status = "disabled";
+};
+
+&acpi_ec0 {
+	status = "disabled";
+};
+
+&acpi_ec1 {
+	status = "disabled";
+};
+
+&emi0 {
+	status = "disabled";
+};
+
+&p80bd0 {
+	status = "disabled";
+};
+
+/* KSO pins are re-used for the eSPI host link */
+&kbd0 {
+	status = "disabled";
+
+	kscan-input {
+		status = "disabled";
+	};
+};
