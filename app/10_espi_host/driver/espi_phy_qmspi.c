@@ -21,7 +21,6 @@
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/drivers/pinctrl.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -32,7 +31,6 @@
 LOG_MODULE_REGISTER(espi_qmspi, LOG_LEVEL_INF);
 
 #define QMSPI_NODE   DT_NODELABEL(spi0)
-#define PINS_NODE    DT_NODELABEL(espi_qmspi_pins)
 #define ZUSER        DT_PATH(zephyr_user)
 
 #define QMSPI_BASE_CLK_HZ  MCHP_QMSPI_INPUT_CLOCK_FREQ_HZ
@@ -42,9 +40,8 @@ static struct qmspi_regs *const qr = (struct qmspi_regs *)DT_REG_ADDR(QMSPI_NODE
 static const struct device *const qmspi_dev = DEVICE_DT_GET(QMSPI_NODE);
 static const struct gpio_dt_spec cs_gpio = GPIO_DT_SPEC_GET(ZUSER, espi_cs_gpios);
 
-PINCTRL_DT_DEFINE(PINS_NODE);
-
 static uint32_t cur_freq;
+static bool ready;
 
 static uint32_t ifm_of(uint8_t io_width)
 {
@@ -128,36 +125,26 @@ static int qmspi_set_freq(uint32_t freq_hz)
 	return 0;
 }
 
-static uint32_t qmspi_get_freq(void)
+const char *espi_phy_name(void)
+{
+	return "qmspi";
+}
+
+int espi_phy_set_freq(uint32_t freq_hz)
+{
+	return ready ? qmspi_set_freq(freq_hz) : -ENODEV;
+}
+
+uint32_t espi_phy_get_freq(void)
 {
 	return cur_freq;
 }
 
-/* Called when this backend is selected */
-static int qmspi_init(uint32_t freq_hz)
+void phy_cs_set(bool level)
 {
-	int ret;
-
-	/* CS# idle high as plain GPIO */
-	ret = gpio_pin_configure(cs_gpio.port, cs_gpio.pin, GPIO_OUTPUT_HIGH);
-	if (ret) {
-		return ret;
+	if (!ready) {
+		return;
 	}
-
-	/* (re)claim CLK/IO pins for QMSPI, e.g. after GPIO bit-banging */
-	ret = pinctrl_apply_state(PINCTRL_DT_DEV_CONFIG_GET(PINS_NODE), PINCTRL_STATE_DEFAULT);
-	if (ret) {
-		LOG_ERR("pinctrl apply failed (%d)", ret);
-		return ret;
-	}
-
-	qmspi_hw_reset();
-
-	return qmspi_set_freq(freq_hz);
-}
-
-static void qmspi_cs_set(bool level)
-{
 	if (level && (qr->STS & MCHP_QMSPI_STS_ACTIVE_RO)) {
 		/* end of transaction: return the controller to idle */
 		qr->EXE = MCHP_QMSPI_EXE_STOP;
@@ -168,11 +155,17 @@ static void qmspi_cs_set(bool level)
 	gpio_pin_set_raw(cs_gpio.port, cs_gpio.pin, level ? 1 : 0);
 }
 
-static int qmspi_tx(const uint8_t *buf, size_t len, uint8_t io_width)
+int phy_tx(const uint8_t *buf, size_t len, uint8_t io_width)
 {
 	size_t n = 0;
 	uint32_t loops = QMSPI_TIMEOUT_LOOPS;
 
+	if (!ready) {
+		return -ENODEV;
+	}
+	if (!len) {
+		return 0;
+	}
 	if (len > MCHP_QMSPI_C_MAX_UNITS) {
 		return -EINVAL;
 	}
@@ -198,11 +191,17 @@ static int qmspi_tx(const uint8_t *buf, size_t len, uint8_t io_width)
 	return qmspi_wait(MCHP_QMSPI_STS_DONE);
 }
 
-static int qmspi_rx(uint8_t *buf, size_t len, uint8_t io_width)
+int phy_rx(uint8_t *buf, size_t len, uint8_t io_width)
 {
 	size_t n = 0;
 	uint32_t loops = QMSPI_TIMEOUT_LOOPS;
 
+	if (!ready) {
+		return -ENODEV;
+	}
+	if (!len) {
+		return 0;
+	}
 	if (len > MCHP_QMSPI_C_MAX_UNITS) {
 		return -EINVAL;
 	}
@@ -223,10 +222,14 @@ static int qmspi_rx(uint8_t *buf, size_t len, uint8_t io_width)
 	return qmspi_wait(MCHP_QMSPI_STS_DONE);
 }
 
-static int qmspi_tar(uint8_t io_width)
+int phy_tar_turnaround(uint8_t io_width)
 {
 	/* unit = bits; in dual/quad mode each clock carries 2/4 bits */
 	uint32_t nbits = 2u * (io_width ? io_width : 1u);
+
+	if (!ready) {
+		return -ENODEV;
+	}
 
 	qmspi_start(ifm_of(io_width) | MCHP_QMSPI_C_TX_DIS | MCHP_QMSPI_C_XFR_UNITS_BITS |
 		    MCHP_QMSPI_C_XFR_NUNITS(nbits));
@@ -234,20 +237,11 @@ static int qmspi_tar(uint8_t io_width)
 	return qmspi_wait(MCHP_QMSPI_STS_DONE);
 }
 
-static const struct espi_phy_ops qmspi_ops = {
-	.name = "qmspi",
-	.init = qmspi_init,
-	.set_freq = qmspi_set_freq,
-	.get_freq = qmspi_get_freq,
-	.cs_set = qmspi_cs_set,
-	.tx = qmspi_tx,
-	.rx = qmspi_rx,
-	.tar = qmspi_tar,
-};
-
-/* Probe: QMSPI block powered / pins muxed by the Zephyr SPI driver */
-static int espi_phy_qmspi_probe(void)
+/* QMSPI block is powered / pins muxed by the Zephyr SPI driver (POST_KERNEL) */
+static int espi_phy_qmspi_init(void)
 {
+	int ret;
+
 	if (!device_is_ready(qmspi_dev)) {
 		LOG_ERR("QMSPI driver not ready");
 		return -ENODEV;
@@ -258,7 +252,23 @@ static int espi_phy_qmspi_probe(void)
 		return -ENODEV;
 	}
 
-	return espi_phy_register(ESPI_PHY_QMSPI, &qmspi_ops);
+	/* CS# idle high as plain GPIO */
+	ret = gpio_pin_configure(cs_gpio.port, cs_gpio.pin, GPIO_OUTPUT_HIGH);
+	if (ret) {
+		return ret;
+	}
+
+	qmspi_hw_reset();
+
+	ret = qmspi_set_freq(CONFIG_ESPI_HOST_DEFAULT_FREQ_HZ);
+	if (ret) {
+		LOG_ERR("invalid default frequency %u", CONFIG_ESPI_HOST_DEFAULT_FREQ_HZ);
+		return ret;
+	}
+
+	ready = true;
+	LOG_INF("PHY qmspi @ %u Hz", cur_freq);
+	return 0;
 }
 
-SYS_INIT(espi_phy_qmspi_probe, APPLICATION, ESPI_INIT_PRIO_DRIVER);
+SYS_INIT(espi_phy_qmspi_init, APPLICATION, ESPI_INIT_PRIO_DRIVER);

@@ -1,7 +1,14 @@
-config ESPI_HOST_PHY_QMSPI
-	bool "eSPI PHY: QMSPI"
-	default y
+choice ESPI_HOST_PHY
+	prompt "eSPI PHY driver"
+	default ESPI_HOST_PHY_SIMULATOR if QEMU_TARGET
+	default ESPI_HOST_PHY_QMSPI
 	depends on ESPI_HOST_SERVICE
+	help
+	  Select the hardware that generates the eSPI link waveforms.
+
+config ESPI_HOST_PHY_QMSPI
+	bool "QMSPI"
+	depends on SOC_SERIES_MEC172X
 	select SPI
 	help
 	  Use the MEC172x QMSPI controller (register level) to generate
@@ -9,10 +16,18 @@ config ESPI_HOST_PHY_QMSPI
 	  power/clock the block and apply its pinctrl.
 
 config ESPI_HOST_PHY_GPIO
-	bool "eSPI PHY: GPIO bit-banging"
-	default y
-	depends on ESPI_HOST_SERVICE
+	bool "GPIO bit-banging"
 	help
 	  Generate eSPI link waveforms by toggling GPIOs. Much slower than
 	  QMSPI (tens/hundreds of kHz) but fully software controlled.
-	  Selectable at run time with "espi phy gpio".
+	  Requires CONFIG_GPIO (enabled in the board .conf).
+
+config ESPI_HOST_PHY_SIMULATOR
+	bool "Simulator (software eSPI target)"
+	help
+	  No hardware: the PHY is a software model of an eSPI target
+	  (configuration registers, PC / VW / OOB / flash channels, WAIT
+	  states, DEFER, ESPI_RESET#, ALERT#). Default on QEMU targets.
+	  Also provides the "espi_sim" shell to inject target-side events.
+
+endchoice

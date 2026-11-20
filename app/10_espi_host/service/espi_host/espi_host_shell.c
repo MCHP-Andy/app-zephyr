@@ -149,8 +149,14 @@ static void print_pkt(const struct shell *sh, const uint8_t *p, size_t n, bool f
 		return;
 	}
 
-	shell_print(sh, "  %s (0x%02x) tag=%u len=%u", cycle_str(p[0], flash_req), p[0],
-		    p[1] >> 4, (unsigned int)espi_hdr_len(p));
+	/* completions without data carry no meaningful length */
+	if (!flash_req && (p[0] == ESPI_CT_CMPL_NO_DATA ||
+			   (p[0] & 0xf9u) == ESPI_CT_CMPL_UNSUCCESS)) {
+		shell_print(sh, "  %s (0x%02x) tag=%u", cycle_str(p[0], false), p[0], p[1] >> 4);
+	} else {
+		shell_print(sh, "  %s (0x%02x) tag=%u len=%u", cycle_str(p[0], flash_req), p[0],
+			    p[1] >> 4, (unsigned int)espi_hdr_len(p));
+	}
 
 	if (flash_req || p[0] <= ESPI_CT_MEM_WR32) {
 		hlen = 7;
@@ -272,26 +278,11 @@ static int report(const struct shell *sh, int ret)
 
 static int cmd_phy(const struct shell *sh, size_t argc, char **argv)
 {
-	if (argc > 1) {
-		enum espi_phy_type t;
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
 
-		if (!strcmp(argv[1], "qmspi")) {
-			t = ESPI_PHY_QMSPI;
-		} else if (!strcmp(argv[1], "gpio")) {
-			t = ESPI_PHY_GPIO;
-		} else {
-			shell_error(sh, "usage: espi phy [qmspi|gpio]");
-			return -EINVAL;
-		}
-		int ret = espi_phy_select(t);
-
-		if (ret) {
-			shell_error(sh, "select %s failed (%d)", argv[1], ret);
-			return ret;
-		}
-	}
-	shell_print(sh, "phy=%s freq=%u Hz io=x%u", espi_phy_name(espi_phy_current()),
-		    espi_phy_get_freq(), espi_host.io_width);
+	shell_print(sh, "phy=%s freq=%u Hz io=x%u", espi_phy_name(), espi_phy_get_freq(),
+		    espi_host.io_width);
 	return 0;
 }
 
@@ -846,7 +837,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_flash,
 );
 
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_espi,
-	SHELL_CMD_ARG(phy, NULL, "Show / select PHY backend [qmspi|gpio]", cmd_phy, 1, 1),
+	SHELL_CMD(phy, NULL, "Show PHY driver (Kconfig), SCLK and I/O width", cmd_phy),
 	SHELL_CMD_ARG(freq, NULL, "Show / set SCLK frequency [hz]", cmd_freq, 1, 1),
 	SHELL_CMD_ARG(io, NULL, "Show / set host I/O width [1|2|4]", cmd_io, 1, 1),
 	SHELL_CMD_ARG(reset, NULL, "ESPI_RESET# [0|1|pulse]", cmd_reset, 1, 1),

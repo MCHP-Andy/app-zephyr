@@ -39,6 +39,7 @@ static const struct gpio_dt_spec cs_gpio = GPIO_DT_SPEC_GET(ZUSER, espi_cs_gpios
 
 static uint32_t half_period_us;
 static uint32_t req_freq;
+static bool ready;
 
 static inline void pin_set(int idx, int v)
 {
@@ -97,7 +98,7 @@ static inline void clk_pulse(void)
 	bb_delay();
 }
 
-static int bb_set_freq(uint32_t freq_hz)
+int espi_phy_set_freq(uint32_t freq_hz)
 {
 	req_freq = freq_hz;
 	/* 0 or very high -> no delay (GPIO API speed limited) */
@@ -105,15 +106,31 @@ static int bb_set_freq(uint32_t freq_hz)
 	return 0;
 }
 
-static uint32_t bb_get_freq(void)
+uint32_t espi_phy_get_freq(void)
 {
 	return half_period_us ? 500000u / half_period_us : req_freq;
 }
 
-/* Called when this backend is selected */
-static int bb_init(uint32_t freq_hz)
+const char *espi_phy_name(void)
 {
+	return "gpio";
+}
+
+static int espi_phy_gpio_init(void)
+{
+	uint32_t freq_hz = CONFIG_ESPI_HOST_DEFAULT_FREQ_HZ;
 	int ret;
+
+	for (size_t i = 0; i < ARRAY_SIZE(bb); i++) {
+		if (!gpio_is_ready_dt(&bb[i])) {
+			LOG_ERR("bit-bang GPIO %u not ready", (unsigned int)i);
+			return -ENODEV;
+		}
+	}
+	if (!gpio_is_ready_dt(&cs_gpio)) {
+		LOG_ERR("CS# GPIO not ready");
+		return -ENODEV;
+	}
 
 	/* gpio_pin_configure() also switches the pin mux back to GPIO */
 	ret = gpio_pin_configure(cs_gpio.port, cs_gpio.pin, GPIO_OUTPUT_HIGH);
@@ -130,11 +147,19 @@ static int bb_init(uint32_t freq_hz)
 		LOG_WRN("GPIO bit-bang: %u Hz requested, running as fast as possible", freq_hz);
 	}
 
-	return bb_set_freq(freq_hz);
+	espi_phy_set_freq(freq_hz);
+	ready = true;
+	LOG_INF("PHY gpio @ %u Hz", espi_phy_get_freq());
+	return 0;
 }
 
-static void bb_cs_set(bool level)
+SYS_INIT(espi_phy_gpio_init, APPLICATION, ESPI_INIT_PRIO_DRIVER);
+
+void phy_cs_set(bool level)
 {
+	if (!ready) {
+		return;
+	}
 	if (level) {
 		pin_set(BB_CLK, 0);
 	}
@@ -142,10 +167,15 @@ static void bb_cs_set(bool level)
 	bb_delay();
 }
 
-static int bb_tx(const uint8_t *buf, size_t len, uint8_t io_width)
+int phy_tx(const uint8_t *buf, size_t len, uint8_t io_width)
 {
 	int n = io_count(io_width);
-	int ret = bb_dir(io_width, true);
+	int ret;
+
+	if (!ready) {
+		return -ENODEV;
+	}
+	ret = bb_dir(io_width, true);
 
 	if (ret) {
 		return ret;
@@ -168,10 +198,15 @@ static int bb_tx(const uint8_t *buf, size_t len, uint8_t io_width)
 	return 0;
 }
 
-static int bb_rx(uint8_t *buf, size_t len, uint8_t io_width)
+int phy_rx(uint8_t *buf, size_t len, uint8_t io_width)
 {
 	int n = io_count(io_width);
-	int ret = bb_dir(io_width, false);
+	int ret;
+
+	if (!ready) {
+		return -ENODEV;
+	}
+	ret = bb_dir(io_width, false);
 
 	if (ret) {
 		return ret;
@@ -202,10 +237,15 @@ static int bb_rx(uint8_t *buf, size_t len, uint8_t io_width)
 	return 0;
 }
 
-static int bb_tar(uint8_t io_width)
+int phy_tar_turnaround(uint8_t io_width)
 {
 	/* 1st TAR clock: host drives lines high, 2nd: lines released */
-	int ret = bb_dir(io_width, true);
+	int ret;
+
+	if (!ready) {
+		return -ENODEV;
+	}
+	ret = bb_dir(io_width, true);
 
 	if (ret) {
 		return ret;
@@ -223,34 +263,3 @@ static int bb_tar(uint8_t io_width)
 
 	return 0;
 }
-
-static const struct espi_phy_ops bb_ops = {
-	.name = "gpio",
-	.init = bb_init,
-	.set_freq = bb_set_freq,
-	.get_freq = bb_get_freq,
-	.cs_set = bb_cs_set,
-	.tx = bb_tx,
-	.rx = bb_rx,
-	.tar = bb_tar,
-};
-
-/* Probe: all bit-bang GPIO controllers ready */
-static int espi_phy_gpio_probe(void)
-{
-	for (size_t i = 0; i < ARRAY_SIZE(bb); i++) {
-		if (!gpio_is_ready_dt(&bb[i])) {
-			LOG_ERR("bit-bang GPIO %u not ready", (unsigned int)i);
-			return -ENODEV;
-		}
-	}
-
-	if (!gpio_is_ready_dt(&cs_gpio)) {
-		LOG_ERR("CS# GPIO not ready");
-		return -ENODEV;
-	}
-
-	return espi_phy_register(ESPI_PHY_GPIO, &bb_ops);
-}
-
-SYS_INIT(espi_phy_gpio_probe, APPLICATION, ESPI_INIT_PRIO_DRIVER);

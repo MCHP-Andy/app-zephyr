@@ -40,29 +40,19 @@
 		espi-reset-gpios = <MCHP_GPIO_DECODE_107 GPIO_ACTIVE_HIGH>;
 		espi-alert-gpios = <MCHP_GPIO_DECODE_112 GPIO_ACTIVE_HIGH>;
 
-		/* GPIO bit-banging backend: CLK, IO0, IO1, IO2, IO3 */
+		/* CONFIG_ESPI_HOST_PHY_GPIO: CLK, IO0, IO1, IO2, IO3 */
 		espi-bb-gpios = <MCHP_GPIO_DECODE_125 GPIO_ACTIVE_HIGH>,
 				<MCHP_GPIO_DECODE_121 GPIO_ACTIVE_HIGH>,
 				<MCHP_GPIO_DECODE_122 GPIO_ACTIVE_HIGH>,
 				<MCHP_GPIO_DECODE_123 GPIO_ACTIVE_HIGH>,
 				<MCHP_GPIO_DECODE_126 GPIO_ACTIVE_HIGH>;
 	};
-
-	/* Pin mux used to give the pins back to QMSPI after GPIO bit-banging */
-	espi_qmspi_pins: espi_qmspi_pins {
-		compatible = "vnd,pinctrl-device";
-		pinctrl-0 = < &pvt_clk_gpio125
-			      &pvt_io0_gpio121
-			      &pvt_io1_gpio122
-			      &pvt_io2_gpio123
-			      &pvt_io3_gpio126 >;
-		pinctrl-names = "default";
-		status = "okay";
-	};
 };
 
-/* QMSPI0: the Zephyr driver only powers the block and applies pinctrl,
- * the application programs the registers directly.
+/* QMSPI0 (CONFIG_ESPI_HOST_PHY_QMSPI): the Zephyr driver only powers the
+ * block and applies pinctrl, the PHY driver programs the registers directly.
+ * With CONFIG_ESPI_HOST_PHY_GPIO the pins are switched back to GPIO by the
+ * bit-bang driver init (gpio_pin_configure() resets the pin mux).
  */
 &spi0 {
 	status = "okay";
