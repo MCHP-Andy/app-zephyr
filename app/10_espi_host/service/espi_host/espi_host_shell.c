@@ -14,9 +14,9 @@
 #include <zephyr/kernel.h>
 #include <zephyr/shell/shell.h>
 
-#include "espi_host.h"
+#include <interface/espi.h>
 #include "espi_host_proto.h"
-#include "espi_phy.h"
+#include <interface/espi_phy.h>
 
 static struct espi_rsp rsp;
 static bool verbose = true;

@@ -14,11 +14,11 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
-#include "espi_host.h"
+#include <interface/espi.h>
 #include "espi_host_xfer.h"
-#include "espi_phy.h"
+#include <interface/espi_phy.h>
 
-LOG_MODULE_REGISTER(espi_xfer, LOG_LEVEL_INF);
+LOG_MODULE_REGISTER(espi_xfer, CONFIG_ESPI_HOST_LOG_LEVEL);
 
 /* What follows the response byte (before status) */
 enum rsp_payload {
@@ -200,7 +200,7 @@ static int run(const uint8_t *cmd, size_t cmd_len, struct xfer_state *s)
 		if (b != ESPI_RSP_WAIT_STATE) {
 			break;
 		}
-		if (r->wait_states >= CONFIG_APP_ESPI_MAX_WAIT_STATES) {
+		if (r->wait_states >= CONFIG_ESPI_HOST_MAX_WAIT_STATES) {
 			return -ETIMEDOUT;
 		}
 	}

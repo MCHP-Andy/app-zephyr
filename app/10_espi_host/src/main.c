@@ -1,32 +1,26 @@
 /*
  * eSPI Host emulator (tester) - entry point
  *
+ * Everything is brought up by SYS_INIT (APPLICATION level):
+ *   ESPI_INIT_PRIO_DRIVER  driver/  QMSPI / GPIO backends probe + register
+ *   ESPI_INIT_PRIO_PHY     service/ PHY manager, side-band pins, default PHY
+ *   ESPI_INIT_PRIO_PROTO   service/ protocol context
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
-#include "espi_host_proto.h"
-#include "espi_phy.h"
+#include <interface/espi_phy.h>
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 int main(void)
 {
-	int ret;
-
 	LOG_INF("eSPI Host emulator on %s", CONFIG_BOARD_TARGET);
-
-	espi_proto_init();
-
-	ret = espi_phy_init();
-	if (ret) {
-		LOG_ERR("PHY init failed (%d)", ret);
-		return ret;
-	}
-
-	LOG_INF("ESPI_RESET# held low. Try: espi init / espi status");
+	LOG_INF("PHY: %s, ESPI_RESET# held low. Try: espi init / espi status",
+		espi_phy_name(espi_phy_current()));
 
 	return 0;
 }

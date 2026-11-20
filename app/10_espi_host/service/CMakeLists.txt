@@ -1,0 +1,1 @@
+add_subdirectory_ifdef(CONFIG_ESPI_HOST_SERVICE espi_host)

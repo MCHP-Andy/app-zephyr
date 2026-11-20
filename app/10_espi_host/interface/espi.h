@@ -5,8 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#ifndef APP_ESPI_HOST_H_
-#define APP_ESPI_HOST_H_
+#pragma once
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -151,4 +150,3 @@ static inline void espi_put_be32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)v;
 }
 
-#endif /* APP_ESPI_HOST_H_ */

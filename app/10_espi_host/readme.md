@@ -13,22 +13,32 @@ Reference: [MicrochipTech/zephyr `samples/boards/mchp_mec5/espi_host_emu`](https
 - Covers all four channels: Peripheral, Virtual Wire, OOB and Flash
 
 ## Software Architecture
+Same layering as `ec_qualcomm`: **interface / driver / service**
 ```
- espi_host_shell.c   Shell layer     : CLI parsing, hex dump, response/status decoding
-        |
- espi_host_proto.c   Protocol layer  : packet/header build, CRC-8, flow control (*_FREE), I/O mode
-        |
- espi_host_xfer.c    Transaction     : CS# low -> CMD -> TAR -> poll WAIT(0x0F) -> RSP
-        |                              -> header/payload -> STATUS[2] -> CRC -> CS# high
- espi_phy.c          PHY abstraction : phy_cs_set / phy_tx / phy_rx / phy_tar_turnaround
-   |-- espi_phy_qmspi.c   QMSPI (FIFO mode, register level)
-   `-- espi_phy_gpio.c    GPIO bit-banging
+10_espi_host/
+├── interface/                 shared API headers (#include <interface/xxx.h>)
+│   ├── espi.h                 eSPI spec constants: opcodes, cycle types, status, config, CRC-8
+│   └── espi_phy.h             PHY API: espi_phy_ops, register, phy_* primitives, init priorities
+├── driver/                    hardware backends (struct espi_phy_ops)
+│   ├── espi_phy_qmspi.c       QMSPI, FIFO mode, register level
+│   └── espi_phy_gpio.c        GPIO bit-banging
+├── service/espi_host/
+│   ├── espi_phy.c             PHY manager: backend select/dispatch, ESPI_RESET# / ALERT#
+│   ├── espi_host_xfer.c       transaction: CS# low -> CMD -> TAR -> poll WAIT(0x0F) -> RSP
+│   │                            -> header/payload -> STATUS[2] -> CRC -> CS# high
+│   ├── espi_host_proto.c      protocol: packet/header build, CRC-8, flow control (*_FREE), I/O mode
+│   └── espi_host_shell.c      shell: CLI parsing, hex dump, response/status decoding
+└── src/main.c
 ```
-`espi_host.h` holds the eSPI spec constants (opcodes, cycle types, status bits, config offsets).
+The transaction layer reads the response one byte at a time. It skips `0x0F` WAIT_STATE bytes, then
+works out the payload length from the response byte, the opcode and the header the target returns.
 
-The response length is not fixed. The transaction layer reads it **one byte at a time**: it skips `0x0F`
-WAIT_STATE bytes, then works out the payload length from the response byte, the opcode and the
-header the target returns.
+### Initialization (SYS_INIT, APPLICATION level)
+| Priority | Function | Layer |
+|----------|----------|-------|
+| `ESPI_INIT_PRIO_DRIVER` (3) | `espi_phy_qmspi_probe` / `espi_phy_gpio_probe`: check devices, `espi_phy_register()` | driver |
+| `ESPI_INIT_PRIO_PHY` (6) | `espi_phy_init`: RESET# low, ALERT# input, select the first registered PHY (QMSPI preferred) | service |
+| `ESPI_INIT_PRIO_PROTO` (9) | `espi_proto_init`: protocol context (x1, flow control on) | service |
 
 ## Hardware Connection
 The default wiring uses the QMSPI **Private SPI** pins (VTR1 = 3.3V). These pins are KSO pins on this board,
@@ -69,10 +79,13 @@ Kconfig options (`prj.conf` or `-DCONFIG_...`):
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `CONFIG_APP_ESPI_PHY_QMSPI` | y | QMSPI backend |
-| `CONFIG_APP_ESPI_PHY_GPIO` | y | GPIO bit-banging backend |
-| `CONFIG_APP_ESPI_DEFAULT_FREQ_HZ` | 4000000 | Initial SCLK |
-| `CONFIG_APP_ESPI_MAX_WAIT_STATES` | 64 | WAIT_STATE bytes before timeout |
+| `CONFIG_ESPI_HOST_PHY_QMSPI` | y | driver: QMSPI backend |
+| `CONFIG_ESPI_HOST_PHY_GPIO` | y | driver: GPIO bit-banging backend |
+| `CONFIG_ESPI_HOST_SERVICE` | y | service: eSPI host |
+| `CONFIG_ESPI_HOST_SHELL` | y | service: `espi` shell commands |
+| `CONFIG_ESPI_HOST_LOG_LEVEL` | default | service log level |
+| `CONFIG_ESPI_HOST_DEFAULT_FREQ_HZ` | 4000000 | Initial SCLK |
+| `CONFIG_ESPI_HOST_MAX_WAIT_STATES` | 64 | WAIT_STATE bytes before timeout |
 
 ## Shell Commands
 ```

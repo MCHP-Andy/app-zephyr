@@ -1,0 +1,36 @@
+menuconfig ESPI_HOST_SERVICE
+	bool "eSPI Host Service"
+	default y
+	select CRC
+	help
+	  eSPI Host (controller) emulator: PHY management, transaction
+	  state machine and eSPI protocol / channel layer.
+
+if ESPI_HOST_SERVICE
+module = ESPI_HOST
+module-str = espi_host
+source "subsys/logging/Kconfig.template.log_config"
+
+config ESPI_HOST_SHELL
+	bool "eSPI Host Shell commands"
+	depends on SHELL
+	default y
+	help
+	  Enable the "espi" shell commands.
+
+config ESPI_HOST_DEFAULT_FREQ_HZ
+	int "Default eSPI clock frequency (Hz)"
+	default 4000000
+	help
+	  Initial SCLK frequency. The QMSPI divider is 96 MHz / N.
+	  The GPIO backend treats this as a target and inserts busy-wait
+	  delays (0 = as fast as possible).
+
+config ESPI_HOST_MAX_WAIT_STATES
+	int "Maximum WAIT_STATE (0x0F) response bytes before timeout"
+	default 64
+
+config ESPI_HOST_RSP_BUF_SIZE
+	int "Response buffer size (bytes)"
+	default 512
+endif

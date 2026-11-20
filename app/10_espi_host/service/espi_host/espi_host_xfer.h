@@ -23,7 +23,7 @@ struct espi_rsp {
 	size_t tx_len;
 
 	/* response phase as received (response byte .. CRC), wait states stripped */
-	uint8_t buf[CONFIG_APP_ESPI_RSP_BUF_SIZE];
+	uint8_t buf[CONFIG_ESPI_HOST_RSP_BUF_SIZE];
 	size_t len;
 
 	uint8_t code;        /* full response byte */

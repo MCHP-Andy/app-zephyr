@@ -32,8 +32,6 @@ struct espi_host_ctx {
 
 extern struct espi_host_ctx espi_host;
 
-void espi_proto_init(void);
-
 /* Send an arbitrary command (CRC is appended when add_crc is true) */
 int espi_cmd_raw(const uint8_t *pkt, size_t len, bool add_crc, struct espi_rsp *rsp);
 /* In-band RESET (16 clocks with all I/O high), host falls back to x1 */

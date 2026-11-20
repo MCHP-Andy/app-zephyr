@@ -22,11 +22,12 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pinctrl.h>
+#include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/sys_io.h>
 
-#include "espi_phy.h"
+#include <interface/espi_phy.h>
 
 LOG_MODULE_REGISTER(espi_qmspi, LOG_LEVEL_INF);
 
@@ -132,18 +133,10 @@ static uint32_t qmspi_get_freq(void)
 	return cur_freq;
 }
 
+/* Called when this backend is selected */
 static int qmspi_init(uint32_t freq_hz)
 {
 	int ret;
-
-	if (!device_is_ready(qmspi_dev)) {
-		LOG_ERR("QMSPI driver not ready");
-		return -ENODEV;
-	}
-
-	if (!gpio_is_ready_dt(&cs_gpio)) {
-		return -ENODEV;
-	}
 
 	/* CS# idle high as plain GPIO */
 	ret = gpio_pin_configure(cs_gpio.port, cs_gpio.pin, GPIO_OUTPUT_HIGH);
@@ -241,7 +234,7 @@ static int qmspi_tar(uint8_t io_width)
 	return qmspi_wait(MCHP_QMSPI_STS_DONE);
 }
 
-const struct espi_phy_ops espi_phy_qmspi_ops = {
+static const struct espi_phy_ops qmspi_ops = {
 	.name = "qmspi",
 	.init = qmspi_init,
 	.set_freq = qmspi_set_freq,
@@ -251,3 +244,21 @@ const struct espi_phy_ops espi_phy_qmspi_ops = {
 	.rx = qmspi_rx,
 	.tar = qmspi_tar,
 };
+
+/* Probe: QMSPI block powered / pins muxed by the Zephyr SPI driver */
+static int espi_phy_qmspi_probe(void)
+{
+	if (!device_is_ready(qmspi_dev)) {
+		LOG_ERR("QMSPI driver not ready");
+		return -ENODEV;
+	}
+
+	if (!gpio_is_ready_dt(&cs_gpio)) {
+		LOG_ERR("CS# GPIO not ready");
+		return -ENODEV;
+	}
+
+	return espi_phy_register(ESPI_PHY_QMSPI, &qmspi_ops);
+}
+
+SYS_INIT(espi_phy_qmspi_probe, APPLICATION, ESPI_INIT_PRIO_DRIVER);

@@ -16,10 +16,11 @@
 
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
-#include "espi_phy.h"
+#include <interface/espi_phy.h>
 
 LOG_MODULE_REGISTER(espi_bb, LOG_LEVEL_INF);
 
@@ -109,15 +110,10 @@ static uint32_t bb_get_freq(void)
 	return half_period_us ? 500000u / half_period_us : req_freq;
 }
 
+/* Called when this backend is selected */
 static int bb_init(uint32_t freq_hz)
 {
 	int ret;
-
-	for (size_t i = 0; i < ARRAY_SIZE(bb); i++) {
-		if (!gpio_is_ready_dt(&bb[i])) {
-			return -ENODEV;
-		}
-	}
 
 	/* gpio_pin_configure() also switches the pin mux back to GPIO */
 	ret = gpio_pin_configure(cs_gpio.port, cs_gpio.pin, GPIO_OUTPUT_HIGH);
@@ -228,7 +224,7 @@ static int bb_tar(uint8_t io_width)
 	return 0;
 }
 
-const struct espi_phy_ops espi_phy_gpio_ops = {
+static const struct espi_phy_ops bb_ops = {
 	.name = "gpio",
 	.init = bb_init,
 	.set_freq = bb_set_freq,
@@ -238,3 +234,23 @@ const struct espi_phy_ops espi_phy_gpio_ops = {
 	.rx = bb_rx,
 	.tar = bb_tar,
 };
+
+/* Probe: all bit-bang GPIO controllers ready */
+static int espi_phy_gpio_probe(void)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(bb); i++) {
+		if (!gpio_is_ready_dt(&bb[i])) {
+			LOG_ERR("bit-bang GPIO %u not ready", (unsigned int)i);
+			return -ENODEV;
+		}
+	}
+
+	if (!gpio_is_ready_dt(&cs_gpio)) {
+		LOG_ERR("CS# GPIO not ready");
+		return -ENODEV;
+	}
+
+	return espi_phy_register(ESPI_PHY_GPIO, &bb_ops);
+}
+
+SYS_INIT(espi_phy_gpio_probe, APPLICATION, ESPI_INIT_PRIO_DRIVER);

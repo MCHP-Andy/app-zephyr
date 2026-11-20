@@ -7,21 +7,26 @@
 #include <errno.h>
 #include <string.h>
 
+#include <zephyr/init.h>
 #include <zephyr/logging/log.h>
 
-#include "espi_host.h"
+#include <interface/espi.h>
+#include <interface/espi_phy.h>
 #include "espi_host_proto.h"
 
-LOG_MODULE_REGISTER(espi_proto, LOG_LEVEL_INF);
+LOG_MODULE_REGISTER(espi_proto, CONFIG_ESPI_HOST_LOG_LEVEL);
 
 struct espi_host_ctx espi_host;
 
-void espi_proto_init(void)
+static int espi_proto_init(void)
 {
 	memset(&espi_host, 0, sizeof(espi_host));
 	espi_host.io_width = 1;
 	espi_host.flow_ctrl = true;
+	return 0;
 }
+
+SYS_INIT(espi_proto_init, APPLICATION, ESPI_INIT_PRIO_PROTO);
 
 const char *espi_rsp_code_str(uint8_t code)
 {
