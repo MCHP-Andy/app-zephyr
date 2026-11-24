@@ -30,6 +30,13 @@ config ESPI_HOST_MAX_WAIT_STATES
 	int "Maximum WAIT_STATE (0x0F) response bytes before timeout"
 	default 64
 
+config ESPI_HOST_LOCK_TIMEOUT_MS
+	int "espi_transfer() lock timeout (ms)"
+	default 1000
+	help
+	  Maximum time espi_transfer() waits for the transport semaphore
+	  held by another thread before returning -EAGAIN.
+
 config ESPI_HOST_RSP_BUF_SIZE
 	int "Response buffer size (bytes)"
 	default 512

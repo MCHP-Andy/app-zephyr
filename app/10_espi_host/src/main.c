@@ -4,7 +4,7 @@
  * Everything is brought up by SYS_INIT (APPLICATION level):
  *   ESPI_INIT_PRIO_DRIVER  driver/  PHY driver selected by Kconfig (QMSPI or GPIO)
  *   ESPI_INIT_PRIO_PHY     service/ side-band pins (ESPI_RESET#, ALERT#)
- *   ESPI_INIT_PRIO_PROTO   service/ protocol context
+ *   ESPI_INIT_PRIO_PROTO   service/ transport context (espi_transfer)
  *
  * SPDX-License-Identifier: Apache-2.0
  */

@@ -1,8 +1,9 @@
 /*
  * eSPI Host emulator - shell interaction layer
  *
- * Parses CLI arguments, prints TX/RX hex dumps and decodes response code,
- * payload and the 16-bit status word into human readable form.
+ * Parses CLI arguments, packs them into a struct espi_request, calls
+ * espi_transfer() and decodes the captured trace (TX/RX hex dump, response
+ * code, payload and the 16-bit status word) into human readable form.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -15,11 +16,14 @@
 #include <zephyr/shell/shell.h>
 
 #include <interface/espi.h>
-#include "espi_host_proto.h"
+#include <interface/espi_host.h>
 #include <interface/espi_phy.h>
 
+/* shell is single threaded: one trace + read buffer for all commands */
 static struct espi_rsp rsp;
+static uint8_t rdata[CONFIG_ESPI_HOST_RSP_BUF_SIZE];
 static bool verbose = true;
+static uint8_t cli_tag;
 
 /* ---- helpers ------------------------------------------------------------ */
 
@@ -268,21 +272,70 @@ static int report(const struct shell *sh, int ret)
 	return 0;
 }
 
-#define RUN(expr)                                                                          \
+/* Run a request with the shell trace / read buffer attached */
+static int xfer(struct espi_request *req)
+{
+	req->tag = cli_tag;
+	req->trace = &rsp;
+	if (!req->read) {
+		req->read = rdata;
+		req->read_size = sizeof(rdata);
+	}
+	return espi_transfer(req);
+}
+
+/* Build a request from designated initializers, run it, print the result */
+#define RUN(...)                                                                           \
 	do {                                                                               \
-		memset(&rsp, 0, offsetof(struct espi_rsp, buf));                           \
-		return report(sh, (expr));                                                 \
+		struct espi_request _req = { __VA_ARGS__ };                                \
+		return report(sh, xfer(&_req));                                            \
 	} while (0)
+
+static int cfg_get(uint16_t ofs, uint32_t *val)
+{
+	uint8_t d[4];
+	struct espi_request req = {
+		.cmd = ESPI_REQ_GET_CONFIG, .addr = ofs, .read = d, .read_size = sizeof(d),
+	};
+	int ret = xfer(&req);
+
+	if (!ret && (req.rsp_code != ESPI_RSP_ACCEPT || req.read_len < 4)) {
+		return -EIO;
+	}
+	if (!ret) {
+		*val = espi_get_le32(d);
+	}
+	return ret;
+}
+
+static int cfg_set(uint16_t ofs, uint32_t val)
+{
+	uint8_t d[4];
+	struct espi_request req = {
+		.cmd = ESPI_REQ_SET_CONFIG, .addr = ofs, .write = d, .len = sizeof(d),
+	};
+	int ret;
+
+	espi_put_le32(d, val);
+	ret = xfer(&req);
+	if (!ret && req.rsp_code != ESPI_RSP_ACCEPT) {
+		return -EIO;
+	}
+	return ret;
+}
 
 /* ---- link / phy --------------------------------------------------------- */
 
 static int cmd_phy(const struct shell *sh, size_t argc, char **argv)
 {
+	struct espi_host_info info;
+
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
+	espi_host_get_info(&info);
 	shell_print(sh, "phy=%s freq=%u Hz io=x%u", espi_phy_name(), espi_phy_get_freq(),
-		    espi_host.io_width);
+		    info.io_width);
 	return 0;
 }
 
@@ -305,17 +358,18 @@ static int cmd_freq(const struct shell *sh, size_t argc, char **argv)
 
 static int cmd_io(const struct shell *sh, size_t argc, char **argv)
 {
+	struct espi_host_info info;
 	unsigned long v;
 
 	if (argc > 1) {
-		if (parse_ul(sh, argv[1], 4, &v) || v == 0 || v == 3) {
+		if (parse_ul(sh, argv[1], 4, &v) || espi_host_set_io_width((uint8_t)v)) {
 			shell_error(sh, "usage: espi io [1|2|4]");
 			return -EINVAL;
 		}
-		espi_host.io_width = (uint8_t)v;
 		shell_warn(sh, "host side only - target must be set via 'espi setcfg 0x08'");
 	}
-	shell_print(sh, "io=x%u", espi_host.io_width);
+	espi_host_get_info(&info);
+	shell_print(sh, "io=x%u", info.io_width);
 	return 0;
 }
 
@@ -323,15 +377,12 @@ static int cmd_reset(const struct shell *sh, size_t argc, char **argv)
 {
 	if (argc > 1) {
 		if (!strcmp(argv[1], "pulse")) {
-			espi_phy_reset_set(false);
+			espi_host_reset(false);
 			k_msleep(10);
-			espi_phy_reset_set(true);
+			espi_host_reset(true);
 		} else {
-			espi_phy_reset_set(argv[1][0] != '0');
+			espi_host_reset(argv[1][0] != '0');
 		}
-		/* eSPI_RESET# returns the target to x1 / default config */
-		espi_host.io_width = 1;
-		espi_host.status_valid = false;
 	}
 	shell_print(sh, "ESPI_RESET# = %d", espi_phy_reset_get());
 	return 0;
@@ -339,11 +390,13 @@ static int cmd_reset(const struct shell *sh, size_t argc, char **argv)
 
 static int cmd_inband_reset(const struct shell *sh, size_t argc, char **argv)
 {
+	struct espi_request req = { .cmd = ESPI_REQ_INBAND_RESET };
+	int ret;
+
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	int ret = espi_inband_reset();
-
+	ret = espi_transfer(&req);
 	shell_print(sh, "in-band RESET sent (%d), io=x1", ret);
 	return ret;
 }
@@ -374,10 +427,13 @@ static int cmd_verbose(const struct shell *sh, size_t argc, char **argv)
 
 static int cmd_fc(const struct shell *sh, size_t argc, char **argv)
 {
+	struct espi_host_info info;
+
 	if (argc > 1) {
-		espi_host.flow_ctrl = !strcmp(argv[1], "on") || argv[1][0] == '1';
+		espi_host_set_flow_ctrl(!strcmp(argv[1], "on") || argv[1][0] == '1');
 	}
-	shell_print(sh, "flow control=%s", espi_host.flow_ctrl ? "on" : "off");
+	espi_host_get_info(&info);
+	shell_print(sh, "flow control=%s", info.flow_ctrl ? "on" : "off");
 	return 0;
 }
 
@@ -389,9 +445,9 @@ static int cmd_tag(const struct shell *sh, size_t argc, char **argv)
 		if (parse_ul(sh, argv[1], 15, &v)) {
 			return -EINVAL;
 		}
-		espi_host.tag = (uint8_t)v;
+		cli_tag = (uint8_t)v;
 	}
-	shell_print(sh, "tag=%u", espi_host.tag);
+	shell_print(sh, "tag=%u", cli_tag);
 	return 0;
 }
 
@@ -401,42 +457,43 @@ static int cmd_status(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	RUN(espi_get_status(&rsp));
+	RUN(.cmd = ESPI_REQ_GET_STATUS);
 }
 
 static int cmd_getcfg(const struct shell *sh, size_t argc, char **argv)
 {
 	unsigned long ofs;
-	uint32_t val;
 
 	ARG_UNUSED(argc);
 	if (parse_ul(sh, argv[1], 0xffff, &ofs)) {
 		return -EINVAL;
 	}
-	RUN(espi_get_config((uint16_t)ofs, &val, &rsp));
+	RUN(.cmd = ESPI_REQ_GET_CONFIG, .addr = ofs);
 }
 
 static int cmd_setcfg(const struct shell *sh, size_t argc, char **argv)
 {
 	unsigned long ofs, val;
+	uint8_t d[4];
 
 	ARG_UNUSED(argc);
 	if (parse_ul(sh, argv[1], 0xffff, &ofs) || parse_ul(sh, argv[2], UINT32_MAX, &val)) {
 		return -EINVAL;
 	}
-	RUN(espi_set_config((uint16_t)ofs, (uint32_t)val, &rsp));
+	espi_put_le32(d, (uint32_t)val);
+	RUN(.cmd = ESPI_REQ_SET_CONFIG, .addr = ofs, .write = d, .len = sizeof(d));
 }
 
 static int cmd_raw(const struct shell *sh, size_t argc, char **argv)
 {
 	uint8_t buf[ESPI_CMD_MAX_LEN];
-	bool add_crc = true;
+	uint16_t flags = 0;
 	int n;
 
 	argc--;
 	argv++;
 	if (argc && !strcmp(argv[0], "-n")) {
-		add_crc = false;
+		flags = ESPI_REQ_F_NO_CRC;
 		argc--;
 		argv++;
 	}
@@ -448,7 +505,7 @@ static int cmd_raw(const struct shell *sh, size_t argc, char **argv)
 	if (n < 0) {
 		return n;
 	}
-	RUN(espi_cmd_raw(buf, n, add_crc, &rsp));
+	RUN(.cmd = ESPI_REQ_RAW, .write = buf, .len = n, .flags = flags);
 }
 
 /* Simple bring-up: release reset, read capabilities, enable channels */
@@ -457,6 +514,7 @@ static int cmd_init(const struct shell *sh, size_t argc, char **argv)
 	static const uint16_t chs[] = { ESPI_CFG_CH0_PC, ESPI_CFG_CH1_VW, ESPI_CFG_CH2_OOB,
 					ESPI_CFG_CH3_FLASH };
 	static const char *const names[] = { "PC", "VW", "OOB", "FLASH" };
+	struct espi_request st = { .cmd = ESPI_REQ_GET_STATUS };
 	unsigned long io = 1;
 	uint32_t v;
 	int ret;
@@ -466,21 +524,19 @@ static int cmd_init(const struct shell *sh, size_t argc, char **argv)
 		return -EINVAL;
 	}
 
-	espi_phy_reset_set(false);
+	espi_host_reset(false);
 	k_msleep(10);
-	espi_phy_reset_set(true);
-	espi_host.io_width = 1;
-	espi_host.status_valid = false;
+	espi_host_reset(true);
 	k_msleep(50);
 
-	ret = espi_get_config(ESPI_CFG_DEVICE_ID, &v, &rsp);
+	ret = cfg_get(ESPI_CFG_DEVICE_ID, &v);
 	if (ret) {
 		shell_error(sh, "GET_CONFIGURATION(0x04) failed");
 		return report(sh, ret);
 	}
 	shell_print(sh, "Device ID     = 0x%08x", v);
 
-	ret = espi_get_config(ESPI_CFG_GENERAL, &v, &rsp);
+	ret = cfg_get(ESPI_CFG_GENERAL, &v);
 	if (ret) {
 		return report(sh, ret);
 	}
@@ -494,7 +550,7 @@ static int cmd_init(const struct shell *sh, size_t argc, char **argv)
 			shell_warn(sh, "target does not support x%lu (sup=%u)", io, sup);
 		} else {
 			v = (v & ~ESPI_GEN_IO_MODE_SEL_MSK) | (sel << ESPI_GEN_IO_MODE_SEL_POS);
-			ret = espi_set_config(ESPI_CFG_GENERAL, v, &rsp);
+			ret = cfg_set(ESPI_CFG_GENERAL, v);
 			if (ret) {
 				return report(sh, ret);
 			}
@@ -504,17 +560,17 @@ static int cmd_init(const struct shell *sh, size_t argc, char **argv)
 	for (size_t i = 0; i < ARRAY_SIZE(chs); i++) {
 		uint32_t en = ESPI_CFG_CH_EN | ((chs[i] == ESPI_CFG_CH0_PC) ? BIT(2) : 0);
 
-		ret = espi_get_config(chs[i], &v, &rsp);
+		ret = cfg_get(chs[i], &v);
 		if (ret) {
 			return report(sh, ret);
 		}
-		ret = espi_set_config(chs[i], v | en, &rsp);
+		ret = cfg_set(chs[i], v | en);
 		if (ret) {
 			shell_warn(sh, "%-5s enable failed", names[i]);
 			continue;
 		}
 		for (int t = 0; t < 100; t++) {
-			if (!espi_get_config(chs[i], &v, &rsp) && (v & ESPI_CFG_CH_RDY)) {
+			if (!cfg_get(chs[i], &v) && (v & ESPI_CFG_CH_RDY)) {
 				break;
 			}
 			k_msleep(1);
@@ -523,9 +579,9 @@ static int cmd_init(const struct shell *sh, size_t argc, char **argv)
 			    (v & ESPI_CFG_CH_RDY) ? "READY" : "not ready");
 	}
 
-	ret = espi_get_status(&rsp);
+	ret = xfer(&st);
 	if (!ret) {
-		print_status(sh, rsp.status);
+		print_status(sh, st.status);
 	}
 	return ret;
 }
@@ -535,35 +591,34 @@ static int cmd_poll(const struct shell *sh, size_t argc, char **argv)
 {
 	static const struct {
 		uint16_t bit;
-		int (*fn)(struct espi_rsp *r);
+		uint8_t cmd;
 		const char *name;
 	} q[] = {
-		{ ESPI_STS_PC_AVAIL, espi_get_pc, "GET_PC" },
-		{ ESPI_STS_NP_AVAIL, espi_get_np, "GET_NP" },
-		{ ESPI_STS_VWIRE_AVAIL, espi_get_vw, "GET_VWIRE" },
-		{ ESPI_STS_OOB_AVAIL, espi_get_oob, "GET_OOB" },
-		{ ESPI_STS_FLASH_C_AVAIL, espi_get_flash_c, "GET_FLASH_C" },
-		{ ESPI_STS_FLASH_NP_AVAIL, espi_get_flash_np, "GET_FLASH_NP" },
+		{ ESPI_STS_PC_AVAIL, ESPI_REQ_GET_PC, "GET_PC" },
+		{ ESPI_STS_NP_AVAIL, ESPI_REQ_GET_NP, "GET_NP" },
+		{ ESPI_STS_VWIRE_AVAIL, ESPI_REQ_GET_VWIRE, "GET_VWIRE" },
+		{ ESPI_STS_OOB_AVAIL, ESPI_REQ_GET_OOB, "GET_OOB" },
+		{ ESPI_STS_FLASH_C_AVAIL, ESPI_REQ_GET_FLASH_C, "GET_FLASH_C" },
+		{ ESPI_STS_FLASH_NP_AVAIL, ESPI_REQ_GET_FLASH_NP, "GET_FLASH_NP" },
 	};
-	uint16_t st;
+	struct espi_request st = { .cmd = ESPI_REQ_GET_STATUS };
 	int ret;
 
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 
-	memset(&rsp, 0, offsetof(struct espi_rsp, buf));
-	ret = espi_get_status(&rsp);
+	ret = xfer(&st);
 	if (ret) {
 		return report(sh, ret);
 	}
-	st = rsp.status;
-	print_status(sh, st);
+	print_status(sh, st.status);
 
 	for (size_t i = 0; i < ARRAY_SIZE(q); i++) {
-		if (st & q[i].bit) {
+		if (st.status & q[i].bit) {
+			struct espi_request req = { .cmd = q[i].cmd };
+
 			shell_print(sh, "--- %s", q[i].name);
-			memset(&rsp, 0, offsetof(struct espi_rsp, buf));
-			report(sh, q[i].fn(&rsp));
+			report(sh, xfer(&req));
 		}
 	}
 	return 0;
@@ -571,69 +626,67 @@ static int cmd_poll(const struct shell *sh, size_t argc, char **argv)
 
 /* ---- peripheral channel ------------------------------------------------- */
 
-static int cmd_pc_iowr(const struct shell *sh, size_t argc, char **argv)
+/* short write: value -> 1/2/4 little-endian bytes */
+static int short_write(const struct shell *sh, uint8_t cmd, char **argv, unsigned long amax)
 {
-	unsigned long port, n, data;
+	unsigned long addr, n, data;
+	uint8_t d[4];
 
-	ARG_UNUSED(argc);
-	if (parse_ul(sh, argv[1], 0xffff, &port) || parse_ul(sh, argv[2], 4, &n) ||
+	if (parse_ul(sh, argv[1], amax, &addr) || parse_ul(sh, argv[2], 4, &n) ||
 	    parse_ul(sh, argv[3], UINT32_MAX, &data)) {
 		return -EINVAL;
 	}
-	RUN(espi_put_iowr_short((uint16_t)port, (uint8_t)n, (uint32_t)data, &rsp));
+	espi_put_le32(d, (uint32_t)data);
+	RUN(.cmd = cmd, .addr = addr, .write = d, .len = n);
+}
+
+static int short_read(const struct shell *sh, uint8_t cmd, char **argv, unsigned long amax,
+		      const char *what)
+{
+	unsigned long addr, n;
+	uint8_t d[4] = { 0 };
+	struct espi_request req = { .cmd = cmd, .read = d, .read_size = sizeof(d) };
+	int ret;
+
+	if (parse_ul(sh, argv[1], amax, &addr) || parse_ul(sh, argv[2], 4, &n)) {
+		return -EINVAL;
+	}
+	req.addr = addr;
+	req.len = n;
+	ret = report(sh, xfer(&req));
+	if (!ret && req.rsp_code == ESPI_RSP_ACCEPT && req.read_len == n) {
+		shell_print(sh, "%s[0x%0*lx] = 0x%0*x", what, amax > 0xffff ? 8 : 4, addr,
+			    (int)(2 * n), espi_get_le32(d));
+	}
+	return ret;
+}
+
+static int cmd_pc_iowr(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	return short_write(sh, ESPI_REQ_IOWR_SHORT, argv, 0xffff);
 }
 
 static int cmd_pc_iord(const struct shell *sh, size_t argc, char **argv)
 {
-	unsigned long port, n;
-	uint32_t val;
-	int ret;
-
 	ARG_UNUSED(argc);
-	if (parse_ul(sh, argv[1], 0xffff, &port) || parse_ul(sh, argv[2], 4, &n)) {
-		return -EINVAL;
-	}
-	memset(&rsp, 0, offsetof(struct espi_rsp, buf));
-	ret = report(sh, espi_put_iord_short((uint16_t)port, (uint8_t)n, &rsp));
-	if (!ret && espi_rsp_code(&rsp) == ESPI_RSP_ACCEPT &&
-	    !espi_rsp_short_data(&rsp, (uint8_t)n, &val)) {
-		shell_print(sh, "IO[0x%04lx] = 0x%0*x", port, (int)(2 * n), val);
-	}
-	return ret;
+	return short_read(sh, ESPI_REQ_IORD_SHORT, argv, 0xffff, "IO");
 }
 
 static int cmd_pc_memwr_s(const struct shell *sh, size_t argc, char **argv)
 {
-	unsigned long addr, n, data;
-
 	ARG_UNUSED(argc);
-	if (parse_ul(sh, argv[1], UINT32_MAX, &addr) || parse_ul(sh, argv[2], 4, &n) ||
-	    parse_ul(sh, argv[3], UINT32_MAX, &data)) {
-		return -EINVAL;
-	}
-	RUN(espi_put_memwr32_short((uint32_t)addr, (uint8_t)n, (uint32_t)data, &rsp));
+	return short_write(sh, ESPI_REQ_MEMWR32_SHORT, argv, UINT32_MAX);
 }
 
 static int cmd_pc_memrd_s(const struct shell *sh, size_t argc, char **argv)
 {
-	unsigned long addr, n;
-	uint32_t val;
-	int ret;
-
 	ARG_UNUSED(argc);
-	if (parse_ul(sh, argv[1], UINT32_MAX, &addr) || parse_ul(sh, argv[2], 4, &n)) {
-		return -EINVAL;
-	}
-	memset(&rsp, 0, offsetof(struct espi_rsp, buf));
-	ret = report(sh, espi_put_memrd32_short((uint32_t)addr, (uint8_t)n, &rsp));
-	if (!ret && espi_rsp_code(&rsp) == ESPI_RSP_ACCEPT &&
-	    !espi_rsp_short_data(&rsp, (uint8_t)n, &val)) {
-		shell_print(sh, "MEM[0x%08lx] = 0x%0*x", addr, (int)(2 * n), val);
-	}
-	return ret;
+	return short_read(sh, ESPI_REQ_MEMRD32_SHORT, argv, UINT32_MAX, "MEM");
 }
 
-static int cmd_pc_memwr(const struct shell *sh, size_t argc, char **argv)
+/* <addr> <b0> [b1 ...] -> request with write payload */
+static int addr_bytes(const struct shell *sh, uint8_t cmd, size_t argc, char **argv)
 {
 	uint8_t data[ESPI_MAX_PAYLOAD];
 	unsigned long addr;
@@ -646,62 +699,68 @@ static int cmd_pc_memwr(const struct shell *sh, size_t argc, char **argv)
 	if (n < 0) {
 		return n;
 	}
-	RUN(espi_put_memwr32((uint32_t)addr, data, n, &rsp));
+	RUN(.cmd = cmd, .addr = addr, .write = data, .len = n);
+}
+
+/* <addr> <len> -> request without payload */
+static int addr_len(const struct shell *sh, uint8_t cmd, char **argv)
+{
+	unsigned long addr, len;
+
+	if (parse_ul(sh, argv[1], UINT32_MAX, &addr) || parse_ul(sh, argv[2], 4096, &len)) {
+		return -EINVAL;
+	}
+	RUN(.cmd = cmd, .addr = addr, .len = len);
+}
+
+static int cmd_pc_memwr(const struct shell *sh, size_t argc, char **argv)
+{
+	return addr_bytes(sh, ESPI_REQ_MEMWR32, argc, argv);
 }
 
 static int cmd_pc_memrd(const struct shell *sh, size_t argc, char **argv)
 {
-	unsigned long addr, len;
-
 	ARG_UNUSED(argc);
-	if (parse_ul(sh, argv[1], UINT32_MAX, &addr) || parse_ul(sh, argv[2], 4096, &len)) {
-		return -EINVAL;
-	}
-	RUN(espi_put_memrd32((uint32_t)addr, len, &rsp));
+	return addr_len(sh, ESPI_REQ_MEMRD32, argv);
 }
 
 static int cmd_pc_get(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	RUN(espi_get_pc(&rsp));
+	RUN(.cmd = ESPI_REQ_GET_PC);
 }
 
 static int cmd_np_get(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	RUN(espi_get_np(&rsp));
+	RUN(.cmd = ESPI_REQ_GET_NP);
 }
 
 /* ---- virtual wire channel ----------------------------------------------- */
 
 static int cmd_vw_put(const struct shell *sh, size_t argc, char **argv)
 {
-	uint8_t pairs[32][2];
-	uint8_t flat[64];
+	uint8_t pairs[ESPI_MAX_PAYLOAD];
 	int n;
 
 	if ((argc - 1) % 2) {
 		shell_error(sh, "usage: espi vw put <idx> <data> [<idx> <data> ...]");
 		return -EINVAL;
 	}
-	n = parse_bytes(sh, argc - 1, argv + 1, flat, sizeof(flat));
+	n = parse_bytes(sh, argc - 1, argv + 1, pairs, sizeof(pairs));
 	if (n < 0) {
 		return n;
 	}
-	for (int i = 0; i < n / 2; i++) {
-		pairs[i][0] = flat[2 * i];
-		pairs[i][1] = flat[2 * i + 1];
-	}
-	RUN(espi_put_vw((const uint8_t(*)[2])pairs, n / 2, &rsp));
+	RUN(.cmd = ESPI_REQ_PUT_VWIRE, .write = pairs, .len = n);
 }
 
 static int cmd_vw_get(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	RUN(espi_get_vw(&rsp));
+	RUN(.cmd = ESPI_REQ_GET_VWIRE);
 }
 
 /* ---- OOB channel -------------------------------------------------------- */
@@ -714,54 +773,33 @@ static int cmd_oob_put(const struct shell *sh, size_t argc, char **argv)
 	if (n < 0) {
 		return n;
 	}
-	RUN(espi_put_oob(data, n, &rsp));
+	RUN(.cmd = ESPI_REQ_PUT_OOB, .write = data, .len = n);
 }
 
 static int cmd_oob_get(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	RUN(espi_get_oob(&rsp));
+	RUN(.cmd = ESPI_REQ_GET_OOB);
 }
 
 /* ---- flash channel ------------------------------------------------------ */
 
 static int cmd_flash_rd(const struct shell *sh, size_t argc, char **argv)
 {
-	unsigned long addr, len;
-
 	ARG_UNUSED(argc);
-	if (parse_ul(sh, argv[1], UINT32_MAX, &addr) || parse_ul(sh, argv[2], 4096, &len)) {
-		return -EINVAL;
-	}
-	RUN(espi_put_flash_np(ESPI_CT_FLASH_READ, (uint32_t)addr, len, NULL, &rsp));
+	return addr_len(sh, ESPI_REQ_FLASH_READ, argv);
 }
 
 static int cmd_flash_wr(const struct shell *sh, size_t argc, char **argv)
 {
-	uint8_t data[ESPI_MAX_PAYLOAD];
-	unsigned long addr;
-	int n;
-
-	if (parse_ul(sh, argv[1], UINT32_MAX, &addr)) {
-		return -EINVAL;
-	}
-	n = parse_bytes(sh, argc - 2, argv + 2, data, sizeof(data));
-	if (n < 0) {
-		return n;
-	}
-	RUN(espi_put_flash_np(ESPI_CT_FLASH_WRITE, (uint32_t)addr, n, data, &rsp));
+	return addr_bytes(sh, ESPI_REQ_FLASH_WRITE, argc, argv);
 }
 
 static int cmd_flash_er(const struct shell *sh, size_t argc, char **argv)
 {
-	unsigned long addr, len;
-
 	ARG_UNUSED(argc);
-	if (parse_ul(sh, argv[1], UINT32_MAX, &addr) || parse_ul(sh, argv[2], 4096, &len)) {
-		return -EINVAL;
-	}
-	RUN(espi_put_flash_np(ESPI_CT_FLASH_ERASE, (uint32_t)addr, len, NULL, &rsp));
+	return addr_len(sh, ESPI_REQ_FLASH_ERASE, argv);
 }
 
 static int cmd_flash_putc(const struct shell *sh, size_t argc, char **argv)
@@ -777,21 +815,31 @@ static int cmd_flash_putc(const struct shell *sh, size_t argc, char **argv)
 	if (n < 0) {
 		return n;
 	}
-	RUN(espi_put_flash_c((uint8_t)tag, data, n, &rsp));
+
+	/* completion carries the tag of the target's request, not cli_tag */
+	struct espi_request req = {
+		.cmd = ESPI_REQ_PUT_FLASH_C, .write = n ? data : NULL, .len = n,
+	};
+
+	req.trace = &rsp;
+	req.read = rdata;
+	req.read_size = sizeof(rdata);
+	req.tag = (uint8_t)tag;
+	return report(sh, espi_transfer(&req));
 }
 
 static int cmd_flash_getc(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	RUN(espi_get_flash_c(&rsp));
+	RUN(.cmd = ESPI_REQ_GET_FLASH_C);
 }
 
 static int cmd_flash_getnp(const struct shell *sh, size_t argc, char **argv)
 {
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
-	RUN(espi_get_flash_np(&rsp));
+	RUN(.cmd = ESPI_REQ_GET_FLASH_NP);
 }
 
 /* ---- command tree ------------------------------------------------------- */

@@ -24,7 +24,7 @@
 /* SYS_INIT (APPLICATION level) ordering */
 #define ESPI_INIT_PRIO_DRIVER  3 /* PHY driver: controller / pins */
 #define ESPI_INIT_PRIO_PHY     6 /* side-band pins: ESPI_RESET#, ALERT# */
-#define ESPI_INIT_PRIO_PROTO   9 /* protocol context */
+#define ESPI_INIT_PRIO_PROTO   9 /* transport context (espi_transfer) */
 
 /* ---- Link primitives ----------------------------------------------------
  * @note Implemented in driver (driver/espi_phy_*.c), called by service

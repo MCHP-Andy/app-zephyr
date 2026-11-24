@@ -19,6 +19,7 @@ Same layering as `ec_qualcomm`: **interface / driver / service**
 10_espi_host/
 ├── interface/                 shared API headers (#include <interface/xxx.h>)
 │   ├── espi.h                 eSPI spec constants: opcodes, cycle types, status, config, CRC-8
+│   ├── espi_host.h            transport API: struct espi_request + espi_transfer()
 │   └── espi_phy.h             PHY API: phy_* primitives, freq, side-band, init priorities
 ├── driver/                    PHY driver, exactly one is built (Kconfig choice)
 │   ├── espi_phy_qmspi.c       QMSPI, FIFO mode, register level
@@ -26,10 +27,12 @@ Same layering as `ec_qualcomm`: **interface / driver / service**
 │   └── espi_phy_simulator.c   software eSPI target (QEMU), incl. RESET#/ALERT# + "espi_sim" shell
 ├── service/espi_host/
 │   ├── espi_sideband.c        ESPI_RESET# / ALERT# (not built with the simulator)
+│   ├── espi_host.c            espi_transfer(): semaphore, flow control (*_FREE), status / config /
+│   │                            I/O mode bookkeeping
+│   ├── espi_host_proto.c      protocol (stateless): request -> header/payload/CRC-8, read data extract
 │   ├── espi_host_xfer.c       transaction: CS# low -> CMD -> TAR -> poll WAIT(0x0F) -> RSP
 │   │                            -> header/payload -> STATUS[2] -> CRC -> CS# high
-│   ├── espi_host_proto.c      protocol: packet/header build, CRC-8, flow control (*_FREE), I/O mode
-│   └── espi_host_shell.c      shell: CLI parsing, hex dump, response/status decoding
+│   └── espi_host_shell.c      shell: CLI -> struct espi_request, hex dump, response/status decoding
 └── src/main.c
 ```
 The transaction layer reads the response one byte at a time. It skips `0x0F` WAIT_STATE bytes, then
@@ -40,7 +43,7 @@ works out the payload length from the response byte, the opcode and the header t
 |----------|----------|-------|
 | `ESPI_INIT_PRIO_DRIVER` (3) | `espi_phy_qmspi_init` / `espi_phy_gpio_init` / `espi_phy_simulator_init`: devices, CS#, pins, default SCLK | driver |
 | `ESPI_INIT_PRIO_PHY` (6) | `espi_sideband_init`: RESET# output low, ALERT# input (hardware PHYs only) | service |
-| `ESPI_INIT_PRIO_PROTO` (9) | `espi_proto_init`: protocol context (x1, flow control on) | service |
+| `ESPI_INIT_PRIO_PROTO` (9) | `espi_host_init`: transport context (x1, flow control on) | service |
 
 ## Hardware Connection
 The default wiring uses the QMSPI **Private SPI** pins (VTR1 = 3.3V). These pins are KSO pins on this board,
@@ -120,6 +123,56 @@ Kconfig options (`prj.conf` or `-DCONFIG_...`):
 | `CONFIG_ESPI_HOST_LOG_LEVEL` | default | service log level |
 | `CONFIG_ESPI_HOST_DEFAULT_FREQ_HZ` | 4000000 | Initial SCLK |
 | `CONFIG_ESPI_HOST_MAX_WAIT_STATES` | 64 | WAIT_STATE bytes before timeout |
+| `CONFIG_ESPI_HOST_LOCK_TIMEOUT_MS` | 1000 | `espi_transfer()` semaphore wait before `-EAGAIN` |
+
+## Transport API
+The application (including the shell) only packs a request and calls **one** function,
+`espi_transfer()` (`#include <interface/espi_host.h>`):
+
+```c
+uint8_t data[4];
+struct espi_request req = {
+	.cmd       = ESPI_REQ_IORD_SHORT,   /* what to do        */
+	.addr      = 0x80,                  /* port / address    */
+	.len       = 1,                     /* data length       */
+	.read      = data,                  /* where data goes   */
+	.read_size = sizeof(data),
+};
+
+int ret = espi_transfer(&req);
+if (ret == 0 && req.rsp_code == ESPI_RSP_ACCEPT) {
+	/* data[0..req.read_len-1], req.status = 16-bit eSPI status */
+}
+```
+
+Inside `espi_transfer()` (all under one semaphore):
+```
+k_sem_take ─> espi_proto_build()   request -> opcode / header / payload / CRC-8
+           ─> flow control         *_FREE check, GET_STATUS refresh if needed
+           ─> espi_xfer()          CS# low ... CRC ... CS# high (PHY)
+           ─> bookkeeping          status, GET/SET_CONFIG cache, I/O mode switch
+           ─> espi_proto_extract() payload -> req->read
+k_sem_give
+```
+
+| Field | Direction | Meaning |
+|-------|-----------|---------|
+| `cmd` | in | `ESPI_REQ_*` (GET_STATUS, GET/SET_CONFIG, IOWR/IORD/MEMWR32/MEMRD32 short, MEMWR32, MEMRD32, GET_PC/NP, PUT/GET_VWIRE, PUT/GET_OOB, FLASH_READ/WRITE/ERASE, PUT/GET_FLASH_C, GET_FLASH_NP, RAW, INBAND_RESET) |
+| `addr` | in | I/O port, memory / flash address, or config offset |
+| `len` | in | data length: short width 1/2/4, read length, or `write` length |
+| `write` | in | payload to send (`len` bytes, little-endian for values) |
+| `read`, `read_size` | in | buffer for returned data (optional) |
+| `tag`, `flags` | in | header tag 0..15; `ESPI_REQ_F_NO_CRC` (RAW), `ESPI_REQ_F_NO_FC` (skip flow control) |
+| `trace` | in | optional `struct espi_rsp` to capture the raw TX / RX bytes (used by the shell) |
+| `rsp_code`, `rsp_mod` | out | response code (`ESPI_RSP_ACCEPT`, `DEFER`, ...) and modifier |
+| `status`, `wait_states`, `read_len` | out | 16-bit status, WAIT_STATE count, bytes stored in `read` |
+
+- Return `0` means the transaction completed with a good CRC; check `rsp_code` for ACCEPT / DEFER / errors.
+  Negative values: `-EINVAL`, `-EBUSY` (flow control), `-ENOBUFS`, `-EBADMSG` (CRC), `-ENODEV` (no response),
+  `-ETIMEDOUT` (WAIT_STATE), `-EPROTO`, `-EAGAIN` (lock timeout), `-EWOULDBLOCK` (called from ISR).
+- Thread safe: callable from several threads, not from ISRs. The host context
+  (`espi_host_get_info()`, `espi_host_set_io_width()`, `espi_host_set_flow_ctrl()`, `espi_host_reset()`)
+  uses the same semaphore.
 
 ## Shell Commands
 ```
@@ -339,7 +392,7 @@ MCHP:~$ espi init 4
 Device ID     = 0x00000001
 General       = 0x0303000f
 [00:00:16.880,000] <inf> espi_sim: [SIM] general cfg 0x0b03000f (x4)
-[00:00:16.880,000] <inf> espi_proto: I/O mode x1 -> x4
+[00:00:16.880,000] <inf> espi_host: I/O mode x1 -> x4
 [00:00:16.880,000] <inf> espi_sim: [SIM] channel PC enabled
 CH PC    cfg  = 0x00000017 READY
 [00:00:16.880,000] <inf> espi_sim: [SIM] channel VW enabled
